@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dormant GitHub Project Finder</title>
+    <!-- Fallback to Inter if Intra is not available locally -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Dormant Project Finder</h1>
+            <p>Find abandoned open-source projects to fork, study, or revive.</p>
+        </header>
+
+        <main>
+            <form method="POST" action="/">
+                <div class="form-group">
+                    <label for="topic">Preset Topics:</label>
+                    <select name="topic" id="topic">
+                        <option value="">-- Select a preset --</option>
+                        <option value="python">Python</option>
+                        <option value="machine-learning">Machine Learning</option>
+                        <option value="web">Web Development</option>
+                        <option value="game-dev">Game Dev</option>
+                        <option value="cli">CLI</option>
+                    </select>
+                </div>
+                
+                <div class="form-group">
+                    <label for="custom_topic">Or Custom Topic/Keyword:</label>
+                    <input type="text" id="custom_topic" name="custom_topic" placeholder="e.g. react, data-science">
+                </div>
+
+                <button type="submit">Search</button>
+            </form>
+
+            {% if error %}
+                <div class="error">{{ error }}</div>
+            {% endif %}
+
+            {% if repos %}
+                <div class="results">
+                    <h2>Found {{ repos|length }} Projects</h2>
+                    <div class="repo-list">
+                        {% for repo in repos %}
+                            <div class="repo-card">
+                                <h3><a href="{{ repo.html_url }}" target="_blank" rel="noopener noreferrer">{{ repo.full_name }}</a></h3>
+                                <p class="description">{{ repo.description or "No description provided." }}</p>
+                                <div class="meta">
+                                    <span>★ {{ repo.stargazers_count }}</span>
+                                    <span>Last Pushed: {{ repo.pushed_at[:10] }}</span>
+                                </div>
+                            </div>
+                        {% endfor %}
+                    </div>
+                </div>
+            {% elif request.method == 'POST' and not error %}
+                <div class="no-results">No projects found matching your criteria.</div>
+            {% endif %}
+        </main>
+    </div>
+</body>
+</html>
