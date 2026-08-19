@@ -11,7 +11,7 @@ A simple Python and Flask web application that interfaces with the GitHub REST A
   - Have not been pushed to since January 1, 2024 (`pushed:<2024-01-01`)
   - Are not officially archived (`archived:false`)
 - **Custom Filters**: Filter projects by predefined topics (e.g., Python, Machine Learning, Web) or search with your own custom keywords.
-- **Minimalist UI**: A fast, responsive, dark monochrome interface without distractions.
+- **Minimalist UI**: A fast, responsive, dark monochrome interface.
 
 ## Tech Stack
 
