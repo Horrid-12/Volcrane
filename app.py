@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timedelta
 from flask import Flask, render_template, request
 import requests
 
@@ -8,39 +9,92 @@ app = Flask(__name__)
 def index():
     repos = []
     error = None
+    
+    # Default form values
+    form_data = {
+        'topic': '',
+        'language': '',
+        'trend_type': 'dormant',
+        'min_stars': '',
+        'min_forks': ''
+    }
+    
     if request.method == 'POST':
-        topic = request.form.get('topic')
-        custom_topic = request.form.get('custom_topic')
+        form_data['topic'] = request.form.get('topic', '')
+        form_data['language'] = request.form.get('language', '')
+        form_data['trend_type'] = request.form.get('trend_type', 'dormant')
+        form_data['min_stars'] = request.form.get('min_stars', '')
+        form_data['min_forks'] = request.form.get('min_forks', '')
         
-        query_topic = custom_topic.strip() if custom_topic else topic
+        topic = form_data['topic'].strip()
+        language = form_data['language'].strip()
+        trend_type = form_data['trend_type']
+        min_stars = form_data['min_stars'].strip()
+        min_forks = form_data['min_forks'].strip()
         
-        if query_topic:
-            # Construct GitHub API query
-            # q={topic} pushed:<2024-01-01 stars:10..500 archived:false
-            query = f"{query_topic} pushed:<2024-01-01 stars:10..500 archived:false"
-            url = "https://api.github.com/search/repositories"
-            params = {
-                "q": query,
-                "sort": "stars",
-                "order": "desc",
-                "per_page": 30
-            }
+        query_parts = []
+        
+        if topic:
+            query_parts.append(f"topic:{topic}")
             
-            headers = {
-                "Accept": "application/vnd.github.v3+json"
-            }
+        if language:
+            query_parts.append(f"language:{language}")
             
-            try:
-                response = requests.get(url, params=params, headers=headers)
-                response.raise_for_status()
-                data = response.json()
-                repos = data.get('items', [])
-            except requests.RequestException as e:
-                error = f"Error fetching data from GitHub: {str(e)}"
-        else:
-            error = "Please select or enter a topic."
+        if min_stars:
+            query_parts.append(f"stars:>={min_stars}")
             
-    return render_template('index.html', repos=repos, error=error)
+        if min_forks:
+            query_parts.append(f"forks:>={min_forks}")
+            
+        # Calculate dates
+        today = datetime.now()
+        one_month_ago = (today - timedelta(days=30)).strftime('%Y-%m-%d')
+        six_months_ago = (today - timedelta(days=180)).strftime('%Y-%m-%d')
+        two_years_ago = (today - timedelta(days=730)).strftime('%Y-%m-%d')
+        
+        sort_by = "stars"
+        order = "desc"
+        
+        # Apply trend filters
+        if trend_type == 'trending':
+            query_parts.append(f"pushed:>{one_month_ago}")
+            query_parts.append("archived:false")
+        elif trend_type == 'inactive':
+            query_parts.append(f"pushed:<{six_months_ago}")
+            query_parts.append("archived:false")
+        elif trend_type == 'dormant':
+            query_parts.append(f"pushed:<{two_years_ago}")
+            query_parts.append("archived:false")
+        elif trend_type == 'archived':
+            query_parts.append("archived:true")
+            
+        # Ensure we have at least one valid search term to avoid GitHub API errors
+        if not query_parts:
+            query_parts.append("stars:>10")
+
+        query = " ".join(query_parts)
+        
+        url = "https://api.github.com/search/repositories"
+        params = {
+            "q": query,
+            "sort": sort_by,
+            "order": order,
+            "per_page": 30
+        }
+        
+        headers = {
+            "Accept": "application/vnd.github.v3+json"
+        }
+        
+        try:
+            response = requests.get(url, params=params, headers=headers)
+            response.raise_for_status()
+            data = response.json()
+            repos = data.get('items', [])
+        except requests.RequestException as e:
+            error = f"Error fetching data from GitHub: {str(e)}"
+            
+    return render_template('index.html', repos=repos, error=error, form_data=form_data)
 
 if __name__ == '__main__':
     app.run(debug=True, port=5000)
