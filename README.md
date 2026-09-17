@@ -1,4 +1,4 @@
-# Dormant GitHub Project Finder (WIP)
+# GitHub Project Finder (WIP)
 
 > **Note:** This project is currently a Work in Progress (WIP).
 
@@ -7,9 +7,6 @@ A simple Python and Flask web application that interfaces with the GitHub REST A
 ## Features
 
 - **Targeted Search**: Queries the GitHub Search API for repositories that:
-  - Have between 10 and 500 stars (`stars:10..500`)
-  - Have not been pushed to since January 1, 2024 (`pushed:<2024-01-01`)
-  - Are not officially archived (`archived:false`)
 - **Custom Filters**: Filter projects by predefined topics (e.g., Python, Machine Learning, Web) or search with your own custom keywords.
 - **Minimalist UI**: A fast, responsive, dark monochrome interface.
 
@@ -57,6 +54,6 @@ A simple Python and Flask web application that interfaces with the GitHub REST A
 - Implement pagination to view beyond the first 30 results.
 - Add GitHub Personal Access Token (PAT) support to increase API rate limits.
 - Add granular filters for programming languages and open issue counts.
-
+- Trending Repos at Loading Like YT
 ## License
 MIT License
