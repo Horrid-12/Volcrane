@@ -202,3 +202,70 @@ button.btn-primary:hover {
     display: flex;
     align-items: center;
 }
+
+.page-indicator {
+    font-size: 0.9rem;
+    font-weight: 400;
+    color: var(--text-secondary);
+    margin-left: 0.5rem;
+}
+
+.pagination {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 2rem;
+    padding-top: 1.5rem;
+    border-top: 1px solid var(--border-color);
+    flex-wrap: wrap;
+}
+
+.page-numbers {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+}
+
+.page-btn, .page-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.5rem 0.85rem;
+    min-width: 2.25rem;
+    height: 2.25rem;
+    font-size: 0.9rem;
+    font-family: inherit;
+    text-decoration: none;
+    color: var(--text-primary);
+    background-color: var(--card-bg);
+    border: 1px solid var(--border-color);
+    user-select: none;
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.page-btn:hover:not(.disabled), .page-num:hover:not(.active) {
+    background-color: var(--border-color);
+    color: var(--accent-color);
+}
+
+.page-num.active {
+    background-color: var(--text-primary);
+    color: var(--bg-color);
+    font-weight: 600;
+    border-color: var(--text-primary);
+}
+
+.page-btn.disabled {
+    color: var(--border-color);
+    cursor: not-allowed;
+    border-color: #262626;
+    background-color: #161616;
+}
+
+.page-ellipsis {
+    padding: 0.5rem 0.5rem;
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+    user-select: none;
+}

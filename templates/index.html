@@ -17,6 +17,7 @@
 
         <main>
             <form method="POST" action="/">
+            <form method="GET" action="/">
                 <div class="filters-grid">
                     <div class="form-group">
                         <label for="trend_type">Trend Type:</label>
@@ -62,6 +63,14 @@
             {% if repos %}
                 <div class="results">
                     <h2>Found {{ repos|length }} Projects</h2>
+                    <h2>
+                        Found {{ total_count }} Projects
+                        {% if total_pages > 1 %}
+                            <span class="page-indicator">
+                                {% if total_count > 1000 %}(Showing top 1,000 &bull; Page {{ current_page }} of {{ total_pages }}){% else %}(Page {{ current_page }} of {{ total_pages }}){% endif %}
+                            </span>
+                        {% endif %}
+                    </h2>
                     <div class="repo-list">
                         {% for repo in repos %}
                             <div class="repo-card">
@@ -76,8 +85,37 @@
                             </div>
                         {% endfor %}
                     </div>
+
+                    {% if total_pages > 1 %}
+                        <nav class="pagination" aria-label="Search results pages">
+                            {% if current_page > 1 %}
+                                <a href="{{ url_for('index', trend_type=form_data.trend_type, language=form_data.language, topic=form_data.topic, min_stars=form_data.min_stars, min_forks=form_data.min_forks, page=current_page - 1) }}" class="page-btn page-prev">&laquo; Previous</a>
+                            {% else %}
+                                <span class="page-btn page-prev disabled">&laquo; Previous</span>
+                            {% endif %}
+
+                            <div class="page-numbers">
+                                {% for p in page_window %}
+                                    {% if p is none %}
+                                        <span class="page-ellipsis">&hellip;</span>
+                                    {% elif p == current_page %}
+                                        <span class="page-num active" aria-current="page">{{ p }}</span>
+                                    {% else %}
+                                        <a href="{{ url_for('index', trend_type=form_data.trend_type, language=form_data.language, topic=form_data.topic, min_stars=form_data.min_stars, min_forks=form_data.min_forks, page=p) }}" class="page-num">{{ p }}</a>
+                                    {% endif %}
+                                {% endfor %}
+                            </div>
+
+                            {% if current_page < total_pages and current_page < 34 %}
+                                <a href="{{ url_for('index', trend_type=form_data.trend_type, language=form_data.language, topic=form_data.topic, min_stars=form_data.min_stars, min_forks=form_data.min_forks, page=current_page + 1) }}" class="page-btn page-next">Next &raquo;</a>
+                            {% else %}
+                                <span class="page-btn page-next disabled">Next &raquo;</span>
+                            {% endif %}
+                        </nav>
+                    {% endif %}
                 </div>
             {% elif request.method == 'POST' and not error %}
+            {% elif search_performed and not error %}
                 <div class="no-results">No projects found matching your criteria.</div>
             {% endif %}
         </main>
