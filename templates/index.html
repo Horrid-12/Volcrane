@@ -16,7 +16,6 @@
         </header>
 
         <main>
-            <form method="POST" action="/">
             <form method="GET" action="/">
                 <div class="filters-grid">
                     <div class="form-group">
@@ -114,7 +113,6 @@
                         </nav>
                     {% endif %}
                 </div>
-            {% elif request.method == 'POST' and not error %}
             {% elif search_performed and not error %}
                 <div class="no-results">No projects found matching your criteria.</div>
             {% endif %}
