@@ -1,0 +1,8 @@
+{
+  "subject": "Apply SlipCode changes",
+  "body": "Automated changes from SlipCode.",
+  "done": "See the commit description and the files changed below.",
+  "notDone": "Nothing obvious from the diff.",
+  "next": "Review the diff, run the checks you rely on, and merge when ready.",
+  "files": []
+}
