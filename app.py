@@ -5,6 +5,7 @@ import requests
 
 app = Flask(__name__)
 
+@app.route('/', methods=['GET', 'POST'])
 def get_pagination_window(current_page, total_pages):
     if total_pages <= 7:
         return list(range(1, total_pages + 1))
@@ -30,7 +31,7 @@ def get_pagination_window(current_page, total_pages):
     pages.append(total_pages)
     return pages
 
-@app.route('/', methods=['GET', 'POST'])
+@app.route('/', methods=['GET'])
 def index():
     repos = []
     error = None
@@ -126,8 +127,10 @@ def index():
             "q": query,
             "sort": sort_by,
             "order": order,
+            "per_page": 30,
             "per_page": per_page,
             "page": current_page,
+            "total_page": total_pages,  
         }
         
         headers = {
@@ -161,6 +164,7 @@ def index():
         except requests.RequestException as e:
             error = f"Error fetching data from GitHub: {str(e)}"
             
+    return render_template('index.html', repos=repos, error=error, form_data=form_data)
     return render_template(
         'index.html',
         repos=repos,

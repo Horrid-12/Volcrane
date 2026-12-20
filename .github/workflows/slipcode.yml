@@ -1,0 +1,455 @@
+name: slipcode
+
+# The web client checks this marker before dispatching. Bump it when the
+# workflow contract changes (branches, artifacts, or step names the client
+# shows) so an older workflow is rejected.
+# slipcode-workflow-version: 4
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt_ct:
+        description: Sealed prompt, base64, sealed to .github/slipcode/runner.pub
+        required: true
+        type: string
+      model:
+        description: Free model ID; defaults to opencode/big-pickle
+        required: false
+        type: string
+      author_name:
+        description: Name to put on the commit
+        required: false
+        type: string
+      author_email:
+        description: Email to put on the commit
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# One rolling branch means runs for a repo must not race each other. Queue
+# instead of cancelling so every prompt still gets a result.
+concurrency:
+  group: slipcode-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    name: Build the change
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Get the latest code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Open the review branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          branch="slipcode/work"
+          git config user.name "slipcode[bot]"
+          git config user.email "slipcode@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch --no-tags origin "$branch"
+            git switch -c "$branch" FETCH_HEAD
+            if ! git merge --no-edit "origin/$DEFAULT_BRANCH"; then
+              echo "could not merge $DEFAULT_BRANCH into $branch; resolve the conflict in the PR branch first" >&2
+              exit 1
+            fi
+          else
+            git switch -c "$branch"
+          fi
+
+      - name: Hide the checkout token from the agent
+        run: |
+          set -euo pipefail
+          # The agent only needs the checkout and its history. Drop the
+          # read-only checkout token so model commands cannot reuse it.
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - name: Remember the starting commit
+        id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Load the trusted scripts
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # The rolling branch may contain unmerged model output. Always seal
+          # prompts and transcripts with the helpers from the default branch.
+          git show "origin/$DEFAULT_BRANCH:scripts/slipcode_seal.py" \
+            > "$RUNNER_TEMP/slipcode_seal.py"
+          git show "origin/$DEFAULT_BRANCH:scripts/slipcode_max_variant.py" \
+            > "$RUNNER_TEMP/slipcode_max_variant.py"
+          git show "origin/$DEFAULT_BRANCH:scripts/slipcode_message.py" \
+            > "$RUNNER_TEMP/slipcode_message.py"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install OpenCode
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check pynacl==1.6.2
+          npm install -g opencode-ai@1.19.6
+
+      - name: Unseal your prompt
+        env:
+          SLIPCODE_RUNNER_KEY: ${{ secrets.SLIPCODE_RUNNER_KEY }}
+          PROMPT_CT: ${{ inputs.prompt_ct }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/runner.key" "$RUNNER_TEMP/prompt.sealed"' EXIT
+          printf '%s' "$SLIPCODE_RUNNER_KEY" > "$RUNNER_TEMP/runner.key"
+          printf '%s' "$PROMPT_CT" > "$RUNNER_TEMP/prompt.sealed"
+          python "$RUNNER_TEMP/slipcode_seal.py" open \
+            --key "$RUNNER_TEMP/runner.key" \
+            --in "$RUNNER_TEMP/prompt.sealed" \
+            --out "$RUNNER_TEMP/prompt.txt" \
+            --base64
+          rm -f "$RUNNER_TEMP/runner.key" "$RUNNER_TEMP/prompt.sealed"
+
+      - name: Run the agent
+        env:
+          SLIPCODE_MODEL: ${{ inputs.model }}
+          NO_COLOR: "1"
+          GITHUB_STEP_SUMMARY: /dev/null
+          GITHUB_ENV: /dev/null
+          GITHUB_OUTPUT: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -uo pipefail
+          command -v opencode >/dev/null || { echo "opencode missing" >&2; exit 1; }
+          [ -s "$RUNNER_TEMP/prompt.txt" ] || { echo "prompt missing" >&2; exit 1; }
+          # Free OpenCode models need no provider credentials.
+          model="${SLIPCODE_MODEL:-opencode/big-pickle}"
+          variant="$(opencode models --verbose | python "$RUNNER_TEMP/slipcode_max_variant.py" "$model")"
+          if [ "$variant" = "-" ]; then
+            variant=""
+          elif [ -z "$variant" ]; then
+            echo "no model metadata for $model" >&2
+            exit 1
+          fi
+          args=(--auto --title "slipcode ${GITHUB_RUN_ID}" --model "$model")
+          if [ -n "$variant" ]; then args+=(--variant "$variant"); fi
+          opencode run "${args[@]}" "$(cat "$RUNNER_TEMP/prompt.txt")" \
+            > "$RUNNER_TEMP/agent.log" 2>&1 || true
+          rm -f "$RUNNER_TEMP/prompt.txt"
+
+      - name: Seal your transcript
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/user.pub" "$RUNNER_TEMP/slipcode_seal.py"' EXIT
+          # Read the key from the pre-agent tree, never from files the agent
+          # could have rewritten. The sealing code came from the default branch.
+          user_key=""
+          for path in .github/slipcode/user.pub .slipcode/user.pub; do
+            if git cat-file -e "$BASE_SHA:$path" 2>/dev/null; then
+              git show "$BASE_SHA:$path" > "$RUNNER_TEMP/user.pub"
+              user_key="$RUNNER_TEMP/user.pub"
+              break
+            fi
+          done
+          if [ -z "$user_key" ]; then
+            echo "no user public key at .github/slipcode/user.pub or .slipcode/user.pub" >&2
+            exit 1
+          fi
+          data="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
+          db="$(opencode db path)"
+          if [ ! -f "$db" ]; then
+            echo "no session database at $db" >&2
+            exit 1
+          fi
+          title="slipcode ${GITHUB_RUN_ID}"
+          session="$(python - "$db" "$title" <<'PY'
+          import sqlite3
+          import sys
+
+          con = sqlite3.connect(sys.argv[1])
+          row = con.execute(
+              "select id from session where title = ? order by time_created desc limit 1",
+              (sys.argv[2],),
+          ).fetchone()
+          if not row:
+              row = con.execute(
+                  "select id from session where parent_id is null "
+                  "order by time_created desc limit 1"
+              ).fetchone()
+          print(row[0] if row else "")
+          PY
+          )"
+          if [ -z "$session" ]; then
+            echo "no session recorded in $db" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/tx"
+          opencode export "$session" > "$RUNNER_TEMP/tx/session.json"
+          cp "$RUNNER_TEMP/agent.log" "$RUNNER_TEMP/tx/agent.log"
+          tar -czf "$RUNNER_TEMP/transcript.tgz" -C "$RUNNER_TEMP/tx" .
+          python "$RUNNER_TEMP/slipcode_seal.py" seal \
+            --key "$user_key" \
+            --in "$RUNNER_TEMP/transcript.tgz" \
+            --out "$RUNNER_TEMP/transcript.sealed"
+          rm -rf "$RUNNER_TEMP/tx" "$RUNNER_TEMP/transcript.tgz" "$RUNNER_TEMP/agent.log"
+          rm -f "$db" "$db-wal" "$db-shm"
+          rm -rf "$data"
+
+      - name: Collect the changes
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Ignore any index or commit the model made; the patch is the final
+          # working tree relative to the trusted base.
+          git reset --quiet "$BASE_SHA"
+          # Never let model output rewrite the public keys. The transcript was
+          # sealed with the pre-agent copy above.
+          for path in \
+            .github/slipcode/user.pub \
+            .github/slipcode/runner.pub \
+            .slipcode/user.pub \
+            .slipcode/runner.pub; do
+            if git cat-file -e "$BASE_SHA:$path" 2>/dev/null; then
+              mkdir -p "$(dirname "$path")"
+              git show "$BASE_SHA:$path" > "$path"
+            else
+              rm -f "$path"
+            fi
+          done
+          git add -A
+          git diff --cached --numstat -z --no-renames "$BASE_SHA" \
+            > "$RUNNER_TEMP/changes.numstat"
+          git diff --cached --binary "$BASE_SHA" > "$RUNNER_TEMP/changes.patch"
+          # Write the fallback result now so the artifact still has per-file
+          # counts and a usable summary if the message model times out.
+          : > "$RUNNER_TEMP/empty"
+          python "$RUNNER_TEMP/slipcode_message.py" \
+            --in "$RUNNER_TEMP/empty" \
+            --out "$RUNNER_TEMP/message.json" \
+            --numstat "$RUNNER_TEMP/changes.numstat"
+          rm -f "$RUNNER_TEMP/empty"
+          wc -c "$RUNNER_TEMP/changes.patch"
+
+      - name: Write the commit message
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          SLIPCODE_MODEL: ${{ inputs.model }}
+          NO_COLOR: "1"
+          GITHUB_STEP_SUMMARY: /dev/null
+          GITHUB_ENV: /dev/null
+          GITHUB_OUTPUT: /dev/null
+          GITHUB_PATH: /dev/null
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/message.json"
+          if [ ! -s "$RUNNER_TEMP/changes.patch" ]; then
+            exit 0
+          fi
+          model="${SLIPCODE_MODEL:-opencode/big-pickle}"
+          variant="$(opencode models --verbose 2>/dev/null | python "$RUNNER_TEMP/slipcode_max_variant.py" "$model" || true)"
+          file="$RUNNER_TEMP/changes.patch"
+          if [ "$(wc -c < "$file")" -gt 100000 ] || grep -q "GIT binary patch" "$file"; then
+            git diff --cached --stat "$BASE_SHA" > "$RUNNER_TEMP/changes.stat"
+            file="$RUNNER_TEMP/changes.stat"
+          fi
+          args=(--title "slipcode message ${GITHUB_RUN_ID}" --model "$model" --file "$file")
+          if [ -n "$variant" ] && [ "$variant" != "-" ]; then
+            args+=(--variant "$variant")
+          fi
+          prompt='The attached file describes a git change: a diff, or a diffstat when the change is too large or binary. Write the commit text and a short review summary for this change.
+          Rules:
+          - Describe only what the diff shows. Do not invent tests, commands, results, or user intent.
+          - Never mention the original task, prompt, transcript, SlipCode, or a run ID.
+          - Do not repeat secrets, tokens, keys, passwords, or credentials; redact them.
+          - If the diff does not support a claim about what is missing, say "Nothing obvious from the diff."
+          - Return JSON only, no code fences, with exactly these five string fields:
+            {"subject": "one imperative line, at most 72 characters",
+             "body": "commit description: 2-4 short Markdown paragraphs or bullets, at most 3000 characters",
+             "done": "what this diff changes, in plain language; 1-3 short bullets",
+             "notDone": "what this diff leaves out, could not complete, or does not verify; only what the diff supports; 1-3 short bullets",
+             "next": "what the reviewer should check or do before merging; 1-3 short bullets"}'
+          opencode run "${args[@]}" "$prompt" > "$RUNNER_TEMP/message.raw" 2>&1 || true
+          python "$RUNNER_TEMP/slipcode_message.py" \
+            --in "$RUNNER_TEMP/message.raw" \
+            --out "$out" \
+            --numstat "$RUNNER_TEMP/changes.numstat" \
+            --fallback-subject "Apply SlipCode changes" \
+            --fallback-body "Automated changes from SlipCode."
+          rm -f "$RUNNER_TEMP/message.raw"
+          db="$(opencode db path 2>/dev/null || true)"
+          if [ -n "$db" ]; then
+            rm -f "$db" "$db-wal" "$db-shm"
+          fi
+          rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
+
+      - name: Save the result
+        uses: actions/upload-artifact@v7
+        with:
+          name: slipcode-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/changes.patch
+            ${{ runner.temp }}/transcript.sealed
+            ${{ runner.temp }}/message.json
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish for review
+    needs: agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Get the latest code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download the result
+        uses: actions/download-artifact@v8
+        with:
+          name: slipcode-${{ github.run_id }}
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Publish the review branch
+        env:
+          AUTHOR_NAME: ${{ inputs.author_name }}
+          AUTHOR_EMAIL: ${{ inputs.author_email }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          message="$RUNNER_TEMP/artifacts/message.json"
+          subject="Apply SlipCode changes"
+          body="Automated changes from SlipCode."
+          if [ -f "$message" ]; then
+            python - "$message" "$RUNNER_TEMP/commit-subject" "$RUNNER_TEMP/commit-body" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          try:
+              data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              data = {}
+          pathlib.Path(sys.argv[2]).write_text(
+              data.get("subject") or "Apply SlipCode changes", encoding="utf-8"
+          )
+          pathlib.Path(sys.argv[3]).write_text(
+              data.get("body") or "Automated changes from SlipCode.", encoding="utf-8"
+          )
+          PY
+            subject="$(cat "$RUNNER_TEMP/commit-subject")"
+            body="$(cat "$RUNNER_TEMP/commit-body")"
+          fi
+          branch="slipcode/work"
+          log="slipcode/transcripts"
+          log_dir="runs/${GITHUB_RUN_ID}"
+          marker="SlipCode-Run: ${GITHUB_RUN_ID}"
+          patch="$RUNNER_TEMP/artifacts/changes.patch"
+          git config user.name "${AUTHOR_NAME:-slipcode[bot]}"
+          git config user.email "${AUTHOR_EMAIL:-slipcode@users.noreply.github.com}"
+
+          apply_run() {
+            if [ -s "$patch" ]; then
+              if ! git apply --binary "$patch"; then
+                if ! git apply --binary --3way "$patch"; then
+                  echo "could not apply changes.patch" >&2
+                  return 2
+                fi
+              fi
+            fi
+            git add -A
+            if git diff --cached --quiet; then
+              return 1
+            fi
+            git commit -m "$subject" -m "$body" -m "$marker"
+            return 0
+          }
+
+          for attempt in 1 2 3; do
+            if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$branch"
+              git switch -C "$branch" FETCH_HEAD
+              if ! git merge --no-edit "origin/$DEFAULT_BRANCH"; then
+                echo "could not merge $DEFAULT_BRANCH into $branch" >&2
+                exit 1
+              fi
+            else
+              git switch -C "$branch" "origin/$DEFAULT_BRANCH"
+            fi
+            if git log --format=%B --fixed-strings --grep="$marker" -n 1 "$branch" \
+              | grep -qF "$marker"; then
+              echo "run already applied to $branch"
+              break
+            fi
+            if apply_run; then
+              if git push origin "$branch"; then
+                break
+              fi
+              if [ "$attempt" = "3" ]; then
+                echo "could not push $branch after 3 attempts" >&2
+                exit 1
+              fi
+              echo "retrying $branch"
+            else
+              status=$?
+              if [ "$status" = "1" ]; then
+                echo "no code changes"
+                break
+              fi
+              exit "$status"
+            fi
+          done
+
+          if git ls-remote --exit-code --heads origin "$log" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "$log"
+            git switch -c "$log" FETCH_HEAD
+          else
+            git switch --orphan "$log"
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          write_log() {
+            mkdir -p "$log_dir"
+            cp "$RUNNER_TEMP/artifacts/transcript.sealed" "$log_dir/transcript.sealed"
+            rm -f "$log_dir/message.json"
+            if [ -f "$message" ]; then
+              cp "$message" "$log_dir/message.json"
+            fi
+            git add "$log_dir"
+            if git diff --cached --quiet; then
+              return 0
+            fi
+            git commit -m "Add sealed transcript" -m "Run ${GITHUB_RUN_ID}"
+          }
+
+          write_log
+          for attempt in 1 2 3; do
+            if git push origin "$log"; then
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "could not push $log after 3 attempts" >&2
+              exit 1
+            fi
+            git fetch --depth=1 origin "$log"
+            git switch -C "$log" FETCH_HEAD
+            write_log
+          done
