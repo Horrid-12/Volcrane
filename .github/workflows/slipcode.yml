@@ -1,9 +1,10 @@
 name: slipcode
 
-# The web client checks this marker before dispatching. Bump it when the
-# workflow contract changes (branches, artifacts, or step names the client
-# shows) so an older workflow is rejected.
-# slipcode-workflow-version: 4
+# The web client checks this marker before dispatching and before updating a
+# repository. Bump it whenever any setup file changes (this workflow or the
+# scripts in scripts/), so an older setup is rejected instead of being
+# overwritten by an ambiguously older deployment.
+# slipcode-workflow-version: 20
 
 on:
   workflow_dispatch:
@@ -41,6 +42,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+      checks: write
     steps:
       - name: Get the latest code
         uses: actions/checkout@v7
@@ -91,6 +93,8 @@ jobs:
             > "$RUNNER_TEMP/slipcode_max_variant.py"
           git show "origin/$DEFAULT_BRANCH:scripts/slipcode_message.py" \
             > "$RUNNER_TEMP/slipcode_message.py"
+          git show "origin/$DEFAULT_BRANCH:scripts/slipcode_agent.py" \
+            > "$RUNNER_TEMP/slipcode_agent.py"
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -101,7 +105,23 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check pynacl==1.6.2
-          npm install -g opencode-ai@1.19.6
+          npm install -g @opencode/cli@2.6.6
+
+      - name: Start live thinking
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          # Best effort: live snapshots ride on a dedicated check run joined
+          # to the dispatched commit. Any failure just disables the feature.
+          : > "$RUNNER_TEMP/slipcode-check-id"
+          payload="$(python -c 'import json,sys; print(json.dumps({"name": "SlipCode live thinking", "head_sha": sys.argv[1], "status": "in_progress"}))' "$HEAD_SHA" 2>/dev/null)" || exit 0
+          [ -n "$payload" ] || exit 0
+          response="$(curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Content-Type: application/json" --data "$payload" "https://api.github.com/repos/${GITHUB_REPOSITORY}/check-runs" 2>/dev/null)" || exit 0
+          check_id="$(printf '%s' "$response" | python -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' 2>/dev/null || true)"
+          printf '%s' "$check_id" > "$RUNNER_TEMP/slipcode-check-id"
+          exit 0
 
       - name: Unseal your prompt
         env:
@@ -128,85 +148,253 @@ jobs:
           GITHUB_ENV: /dev/null
           GITHUB_OUTPUT: /dev/null
           GITHUB_PATH: /dev/null
+          # The driver reads pending answers from the data branch and leaves
+          # these out of the agent's own environment.
+          GH_TOKEN: ${{ github.token }}
+          SLIPCODE_RUNNER_KEY: ${{ secrets.SLIPCODE_RUNNER_KEY }}
+          # Policy: git push, sudo, and reads of .env files are denied. The
+          # question tool is allowed but answered through the relay in
+          # slipcode_agent.py; inline config outranks the repo's own config.
+          OPENCODE_CONFIG_CONTENT: '{"permissions":[{"action":"shell","resource":"git push *","effect":"deny"},{"action":"shell","resource":"sudo *","effect":"deny"},{"action":"read","resource":"*.env","effect":"deny"},{"action":"read","resource":"*.env.*","effect":"deny"},{"action":"read","resource":"*.env.example","effect":"allow"}]}'
         run: |
           set -uo pipefail
           command -v opencode >/dev/null || { echo "opencode missing" >&2; exit 1; }
           [ -s "$RUNNER_TEMP/prompt.txt" ] || { echo "prompt missing" >&2; exit 1; }
-          # Free OpenCode models need no provider credentials.
+          # Questions go to the website through the relay; keep them rare and
+          # useful. The relay answers with "proceed" after a timeout anyway.
+          printf '%s\n' "" "---" "Non-interactive run: you may ask at most two short questions with the question tool, only when you truly need a decision, and no answer may arrive. Otherwise choose the most reasonable interpretation, state the assumption in your final summary, and continue. If you are blocked, make the smallest safe change and explain what remains." >> "$RUNNER_TEMP/prompt.txt"
+          # Free OpenCode models need no provider credentials. The highest
+          # reasoning variant comes from the models.dev catalogue, the same
+          # source the web client's model list uses.
           model="${SLIPCODE_MODEL:-opencode/big-pickle}"
-          variant="$(opencode models --verbose | python "$RUNNER_TEMP/slipcode_max_variant.py" "$model")"
+          variant="$(curl -fsS https://models.dev/api.json | python "$RUNNER_TEMP/slipcode_max_variant.py" "$model")"
           if [ "$variant" = "-" ]; then
             variant=""
           elif [ -z "$variant" ]; then
             echo "no model metadata for $model" >&2
             exit 1
           fi
-          args=(--auto --title "slipcode ${GITHUB_RUN_ID}" --model "$model")
-          if [ -n "$variant" ]; then args+=(--variant "$variant"); fi
-          opencode run "${args[@]}" "$(cat "$RUNNER_TEMP/prompt.txt")" \
-            > "$RUNNER_TEMP/agent.log" 2>&1 || true
-          rm -f "$RUNNER_TEMP/prompt.txt"
+          model_ref="$model"
+          if [ -n "$variant" ]; then model_ref="$model#$variant"; fi
+          # The driver speaks ACP to OpenCode, relays questions, and records
+          # the exit status. It runs in the background so the next step can
+          # publish live thinking snapshots while OpenCode works; that step
+          # waits for this pid and removes the prompt file afterwards.
+          nohup python "$RUNNER_TEMP/slipcode_agent.py" run \
+            --prompt "$RUNNER_TEMP/prompt.txt" \
+            --model "$model_ref" \
+            --question-file "$RUNNER_TEMP/live-question.json" \
+            --conclusion-file "$RUNNER_TEMP/agent-conclusion.md" \
+            --exit-file "$RUNNER_TEMP/opencode.exit" \
+            --log "$RUNNER_TEMP/agent.log" \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            > "$RUNNER_TEMP/agent.out" 2>&1 &
+          echo $! > "$RUNNER_TEMP/opencode.pid"
 
-      - name: Seal your transcript
+      - name: Publish live thinking
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 45
         env:
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ steps.base.outputs.sha }}
+          QUESTION_FILE: ${{ runner.temp }}/live-question.json
         run: |
-          set -euo pipefail
-          umask 077
-          trap 'rm -f "$RUNNER_TEMP/user.pub" "$RUNNER_TEMP/slipcode_seal.py"' EXIT
-          # Read the key from the pre-agent tree, never from files the agent
-          # could have rewritten. The sealing code came from the default branch.
+          set -o pipefail
+          # Best effort: seal the latest reasoning snapshot from the live
+          # session and publish it as check-run output for the website. The
+          # agent process was launched without GH_TOKEN in its environment.
+          pid="$(cat "$RUNNER_TEMP/opencode.pid" 2>/dev/null || true)"
+          check_id="$(cat "$RUNNER_TEMP/slipcode-check-id" 2>/dev/null || true)"
+
+          # Complete the informational check run when this step ends, using
+          # OpenCode's exit status. Without this it would stay in progress.
+          complete_check() {
+            [ -n "${check_id:-}" ] || return 0
+            code="$(cat "$RUNNER_TEMP/opencode.exit" 2>/dev/null || true)"
+            if [ -z "$code" ]; then
+              conclusion="neutral"
+            elif [ "$code" = "0" ]; then
+              conclusion="success"
+            else
+              conclusion="failure"
+            fi
+            curl -sS -X PATCH \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/json" \
+              --data "{\"status\":\"completed\",\"conclusion\":\"$conclusion\"}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/check-runs/$check_id" \
+              >/dev/null 2>&1 || true
+          }
+          cleanup_live() {
+            rm -f "$RUNNER_TEMP/live-session.json" "$RUNNER_TEMP/live-snapshot.json" \
+              "$RUNNER_TEMP/live-payload.json" "$RUNNER_TEMP/live-user.pub" \
+              "$RUNNER_TEMP/live-question.json"
+            complete_check
+          }
+          trap cleanup_live EXIT
+
+          [ -n "$pid" ] || exit 0
           user_key=""
           for path in .github/slipcode/user.pub .slipcode/user.pub; do
             if git cat-file -e "$BASE_SHA:$path" 2>/dev/null; then
-              git show "$BASE_SHA:$path" > "$RUNNER_TEMP/user.pub"
-              user_key="$RUNNER_TEMP/user.pub"
+              git show "$BASE_SHA:$path" > "$RUNNER_TEMP/live-user.pub"
+              user_key="$RUNNER_TEMP/live-user.pub"
               break
             fi
           done
-          if [ -z "$user_key" ]; then
-            echo "no user public key at .github/slipcode/user.pub or .slipcode/user.pub" >&2
-            exit 1
-          fi
-          data="${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
-          db="$(opencode db path)"
-          if [ ! -f "$db" ]; then
-            echo "no session database at $db" >&2
-            exit 1
-          fi
-          title="slipcode ${GITHUB_RUN_ID}"
-          session="$(python - "$db" "$title" <<'PY'
+          started="$(date +%s)"
+          publish_snapshot() {
+            [ -n "$check_id" ] || return 0
+            [ -n "$user_key" ] || return 0
+            db="$(opencode debug paths db 2>/dev/null || true)"
+            [ -f "$db" ] || return 0
+            session="$(python - "$db" "slipcode ${GITHUB_RUN_ID}" <<'PY'
           import sqlite3
           import sys
 
           con = sqlite3.connect(sys.argv[1])
           row = con.execute(
-              "select id from session where title = ? order by time_created desc limit 1",
+              "select id from session_v2 where title = ? order by time_created desc limit 1",
               (sys.argv[2],),
           ).fetchone()
           if not row:
               row = con.execute(
-                  "select id from session where parent_id is null "
+                  "select id from session_v2 where parent_id is null "
                   "order by time_created desc limit 1"
               ).fetchone()
           print(row[0] if row else "")
           PY
           )"
-          if [ -z "$session" ]; then
-            echo "no session recorded in $db" >&2
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/tx"
-          opencode export "$session" > "$RUNNER_TEMP/tx/session.json"
-          cp "$RUNNER_TEMP/agent.log" "$RUNNER_TEMP/tx/agent.log"
-          tar -czf "$RUNNER_TEMP/transcript.tgz" -C "$RUNNER_TEMP/tx" .
-          python "$RUNNER_TEMP/slipcode_seal.py" seal \
-            --key "$user_key" \
-            --in "$RUNNER_TEMP/transcript.tgz" \
-            --out "$RUNNER_TEMP/transcript.sealed"
-          rm -rf "$RUNNER_TEMP/tx" "$RUNNER_TEMP/transcript.tgz" "$RUNNER_TEMP/agent.log"
-          rm -f "$db" "$db-wal" "$db-shm"
-          rm -rf "$data"
+            [ -n "$session" ] || return 0
+            timeout 10 opencode session export "$session" > "$RUNNER_TEMP/live-session.json" 2>/dev/null || return 0
+            elapsed=$(( $(date +%s) - started ))
+            python - "$RUNNER_TEMP/live-session.json" "$elapsed" > "$RUNNER_TEMP/live-snapshot.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          try:
+              with open(sys.argv[1], encoding="utf-8") as handle:
+                  data = json.load(handle)
+          except Exception:
+              data = {}
+          thinking = ""
+          last_text = ""
+          activity = ""
+          # One ordered timeline: reasoning and tool calls interleaved as
+          # they happened, so the website can replay the run in order.
+          events = []
+          thought_count = 0
+          if isinstance(data, list):
+              messages = data
+          elif isinstance(data, dict):
+              messages = data.get("messages") or []
+          else:
+              messages = None
+          for message in messages or []:
+              if not isinstance(message, dict):
+                  continue
+              # V2 export: assistant messages carry content items; the
+              # message time span stands in for per-part timing.
+              duration = None
+              msg_time = message.get("time") if isinstance(message.get("time"), dict) else {}
+              start = msg_time.get("created")
+              end = msg_time.get("completed")
+              if isinstance(start, (int, float)) and isinstance(end, (int, float)) and end >= start:
+                  duration = round((end - start) / 1000)
+              for part in message.get("content") or message.get("parts") or []:
+                  if not isinstance(part, dict):
+                      continue
+                  kind = part.get("type")
+                  text = part.get("text")
+                  if kind == "reasoning" and isinstance(text, str) and text.strip():
+                      thinking = text.strip()
+                      value = thinking
+                      thought_count += 1
+                      events.append({
+                          "kind": "thought",
+                          "text": value[:800] + ("…" if len(value) > 800 else ""),
+                          "duration_seconds": duration,
+                      })
+                  elif kind == "text" and isinstance(text, str) and text.strip():
+                      last_text = text.strip()
+                  elif kind == "tool":
+                      tool = part.get("name") or part.get("tool")
+                      tool = tool if isinstance(tool, str) else "tool"
+                      state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                      title = state.get("title") if isinstance(state.get("title"), str) else ""
+                      if not title and isinstance(state.get("input"), dict):
+                          for v in state["input"].values():
+                              if isinstance(v, str) and v.strip():
+                                  title = v.strip().splitlines()[0][:80]
+                                  break
+                      activity = f"{tool}: {title}" if title else tool
+                      status = state.get("status")
+                      events.append({
+                          "kind": "tool",
+                          "name": tool,
+                          "title": title[:80],
+                          "status": status if isinstance(status, str) else "",
+                      })
+          if not thinking:
+              thinking = last_text
+          question = None
+          question_path = os.environ.get("QUESTION_FILE", "")
+          if question_path and os.path.isfile(question_path):
+              try:
+                  with open(question_path, encoding="utf-8") as handle:
+                      question = json.load(handle)
+              except (OSError, ValueError):
+                  question = None
+          tokens = None
+          info = data.get("info") if isinstance(data, dict) else None
+          raw_tokens = info.get("tokens") if isinstance(info, dict) else None
+          if isinstance(raw_tokens, dict):
+              def _n(v):
+                  return int(v) if isinstance(v, (int, float)) and v >= 0 else 0
+              tokens = {
+                  "input": _n(raw_tokens.get("input")),
+                  "output": _n(raw_tokens.get("output")),
+                  "reasoning": _n(raw_tokens.get("reasoning")),
+              }
+          payload = {
+              "elapsed_seconds": int(sys.argv[2]),
+              "events": events[-80:],
+              "thought_count": thought_count,
+              "thinking": thinking[-1500:],
+              "activity": activity,
+              "tokens": tokens,
+          }
+          if question:
+              payload["question"] = question
+          print(json.dumps(payload, ensure_ascii=False))
+          PY
+            [ -s "$RUNNER_TEMP/live-snapshot.json" ] || return 0
+            python "$RUNNER_TEMP/slipcode_seal.py" seal --key "$user_key" --in "$RUNNER_TEMP/live-snapshot.json" --out "$RUNNER_TEMP/live-snapshot.sealed" 2>/dev/null || return 0
+            python - "$RUNNER_TEMP/live-snapshot.sealed" > "$RUNNER_TEMP/live-payload.json" <<'PY'
+          import base64
+          import json
+          import sys
+
+          with open(sys.argv[1], "rb") as handle:
+              sealed = handle.read()
+          print(json.dumps({"output": {"title": "SlipCode thinking", "summary": "Live reasoning snapshot", "text": base64.b64encode(sealed).decode()}}))
+          PY
+            curl -sS -X PATCH -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -H "Content-Type: application/json" --data-binary @"$RUNNER_TEMP/live-payload.json" "https://api.github.com/repos/${GITHUB_REPOSITORY}/check-runs/$check_id" >/dev/null 2>&1 || true
+            rm -f "$RUNNER_TEMP/live-session.json" "$RUNNER_TEMP/live-snapshot.json" \
+              "$RUNNER_TEMP/live-payload.json"
+          }
+          while kill -0 "$pid" 2>/dev/null; do
+            publish_snapshot || true
+            sleep 5
+          done
+          publish_snapshot || true
+          rm -f "$RUNNER_TEMP/prompt.txt"
+          exit 0
 
       - name: Collect the changes
         env:
@@ -216,8 +404,7 @@ jobs:
           # Ignore any index or commit the model made; the patch is the final
           # working tree relative to the trusted base.
           git reset --quiet "$BASE_SHA"
-          # Never let model output rewrite the public keys. The transcript was
-          # sealed with the pre-agent copy above.
+          # Never let model output rewrite the public keys.
           for path in \
             .github/slipcode/user.pub \
             .github/slipcode/runner.pub \
@@ -233,66 +420,21 @@ jobs:
           git add -A
           git diff --cached --numstat -z --no-renames "$BASE_SHA" \
             > "$RUNNER_TEMP/changes.numstat"
+          git diff --cached --name-status -z --no-renames "$BASE_SHA" \
+            > "$RUNNER_TEMP/changes.namestatus"
           git diff --cached --binary "$BASE_SHA" > "$RUNNER_TEMP/changes.patch"
-          # Write the fallback result now so the artifact still has per-file
-          # counts and a usable summary if the message model times out.
-          : > "$RUNNER_TEMP/empty"
+          # The result is the agent's own concluding message, redacted and
+          # paired with per-file counts; no second model call is made.
           python "$RUNNER_TEMP/slipcode_message.py" \
-            --in "$RUNNER_TEMP/empty" \
+            --conclusion "$RUNNER_TEMP/agent-conclusion.md" \
             --out "$RUNNER_TEMP/message.json" \
-            --numstat "$RUNNER_TEMP/changes.numstat"
-          rm -f "$RUNNER_TEMP/empty"
-          wc -c "$RUNNER_TEMP/changes.patch"
-
-      - name: Write the commit message
-        continue-on-error: true
-        timeout-minutes: 5
-        env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
-          SLIPCODE_MODEL: ${{ inputs.model }}
-          NO_COLOR: "1"
-          GITHUB_STEP_SUMMARY: /dev/null
-          GITHUB_ENV: /dev/null
-          GITHUB_OUTPUT: /dev/null
-          GITHUB_PATH: /dev/null
-        run: |
-          set -uo pipefail
-          out="$RUNNER_TEMP/message.json"
-          if [ ! -s "$RUNNER_TEMP/changes.patch" ]; then
-            exit 0
-          fi
-          model="${SLIPCODE_MODEL:-opencode/big-pickle}"
-          variant="$(opencode models --verbose 2>/dev/null | python "$RUNNER_TEMP/slipcode_max_variant.py" "$model" || true)"
-          file="$RUNNER_TEMP/changes.patch"
-          if [ "$(wc -c < "$file")" -gt 100000 ] || grep -q "GIT binary patch" "$file"; then
-            git diff --cached --stat "$BASE_SHA" > "$RUNNER_TEMP/changes.stat"
-            file="$RUNNER_TEMP/changes.stat"
-          fi
-          args=(--title "slipcode message ${GITHUB_RUN_ID}" --model "$model" --file "$file")
-          if [ -n "$variant" ] && [ "$variant" != "-" ]; then
-            args+=(--variant "$variant")
-          fi
-          prompt='The attached file describes a git change: a diff, or a diffstat when the change is too large or binary. Write the commit text and a short review summary for this change.
-          Rules:
-          - Describe only what the diff shows. Do not invent tests, commands, results, or user intent.
-          - Never mention the original task, prompt, transcript, SlipCode, or a run ID.
-          - Do not repeat secrets, tokens, keys, passwords, or credentials; redact them.
-          - If the diff does not support a claim about what is missing, say "Nothing obvious from the diff."
-          - Return JSON only, no code fences, with exactly these five string fields:
-            {"subject": "one imperative line, at most 72 characters",
-             "body": "commit description: 2-4 short Markdown paragraphs or bullets, at most 3000 characters",
-             "done": "what this diff changes, in plain language; 1-3 short bullets",
-             "notDone": "what this diff leaves out, could not complete, or does not verify; only what the diff supports; 1-3 short bullets",
-             "next": "what the reviewer should check or do before merging; 1-3 short bullets"}'
-          opencode run "${args[@]}" "$prompt" > "$RUNNER_TEMP/message.raw" 2>&1 || true
-          python "$RUNNER_TEMP/slipcode_message.py" \
-            --in "$RUNNER_TEMP/message.raw" \
-            --out "$out" \
             --numstat "$RUNNER_TEMP/changes.numstat" \
-            --fallback-subject "Apply SlipCode changes" \
-            --fallback-body "Automated changes from SlipCode."
-          rm -f "$RUNNER_TEMP/message.raw"
-          db="$(opencode db path 2>/dev/null || true)"
+            --name-status "$RUNNER_TEMP/changes.namestatus"
+          rm -f "$RUNNER_TEMP/agent-conclusion.md"
+          wc -c "$RUNNER_TEMP/changes.patch"
+          # Drop the OpenCode data (session transcripts live in the database
+          # in plaintext) now that the run is over.
+          db="$(opencode debug paths db 2>/dev/null || true)"
           if [ -n "$db" ]; then
             rm -f "$db" "$db-wal" "$db-shm"
           fi
@@ -304,14 +446,34 @@ jobs:
           name: slipcode-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/changes.patch
-            ${{ runner.temp }}/transcript.sealed
+            ${{ runner.temp }}/live-snapshot.sealed
             ${{ runner.temp }}/message.json
           retention-days: 7
           if-no-files-found: error
 
+      - name: Check the agent result
+        run: |
+          set -uo pipefail
+          code="$(cat "$RUNNER_TEMP/opencode.exit" 2>/dev/null || echo missing)"
+          if [ "$code" != "0" ]; then
+            echo "OpenCode exited with status $code." >&2
+            # The driver's output and OpenCode's own log explain a failure;
+            # neither is uploaded anywhere else.
+            if [ -s "$RUNNER_TEMP/agent.out" ]; then
+              echo "--- driver output (tail)" >&2
+              tail -n 40 "$RUNNER_TEMP/agent.out" >&2
+            fi
+            if [ -s "$RUNNER_TEMP/agent.log" ]; then
+              echo "--- opencode log (tail)" >&2
+              tail -n 20 "$RUNNER_TEMP/agent.log" >&2
+            fi
+            exit 1
+          fi
+
   publish:
     name: Publish for review
     needs: agent
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -333,11 +495,13 @@ jobs:
           AUTHOR_NAME: ${{ inputs.author_name }}
           AUTHOR_EMAIL: ${{ inputs.author_email }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          SLIPCODE_RUNNER_KEY: ${{ secrets.SLIPCODE_RUNNER_KEY }}
         run: |
           set -euo pipefail
           message="$RUNNER_TEMP/artifacts/message.json"
-          subject="Apply SlipCode changes"
-          body="Automated changes from SlipCode."
+          subject="Apply changes"
+          body="Automated changes."
           if [ -f "$message" ]; then
             python - "$message" "$RUNNER_TEMP/commit-subject" "$RUNNER_TEMP/commit-body" <<'PY'
           import json
@@ -349,22 +513,115 @@ jobs:
           except (OSError, ValueError):
               data = {}
           pathlib.Path(sys.argv[2]).write_text(
-              data.get("subject") or "Apply SlipCode changes", encoding="utf-8"
+              data.get("subject") or "Apply changes", encoding="utf-8"
           )
+          # commitBody is the conclusion minus the duplicated subject line;
+          # older result files have no such field and keep the full body.
+          commit_body = data["commitBody"] if "commitBody" in data else data.get("body", "")
           pathlib.Path(sys.argv[3]).write_text(
-              data.get("body") or "Automated changes from SlipCode.", encoding="utf-8"
+              commit_body or "", encoding="utf-8"
           )
           PY
             subject="$(cat "$RUNNER_TEMP/commit-subject")"
             body="$(cat "$RUNNER_TEMP/commit-body")"
           fi
           branch="slipcode/work"
-          log="slipcode/transcripts"
-          log_dir="runs/${GITHUB_RUN_ID}"
-          marker="SlipCode-Run: ${GITHUB_RUN_ID}"
+          data="slipcode/data"
+          marker="Run-Id: ${GITHUB_RUN_ID}"
           patch="$RUNNER_TEMP/artifacts/changes.patch"
           git config user.name "${AUTHOR_NAME:-slipcode[bot]}"
           git config user.email "${AUTHOR_EMAIL:-slipcode@users.noreply.github.com}"
+          # The review round-trip seals/unseals with the helper below; this
+          # job runs on a fresh VM without the package the agent job got.
+          python -m pip install --disable-pip-version-check pynacl==1.6.2
+
+          # Let the user review the commit message before anything is
+          # committed. The candidate is sealed to the user key on the data
+          # branch; this job then waits up to five minutes for a sealed
+          # reply holding the edited subject/body. No answer (or any
+          # failure here) commits the candidate as-is.
+          # The candidate push below switches this worktree to the data
+          # branch, which has no scripts/; keep a copy in the temp dir.
+          cp scripts/slipcode_seal.py "$RUNNER_TEMP/review-seal.py"
+          review_candidate="$RUNNER_TEMP/commit-review.json"
+          python - "$subject" "$body" "$review_candidate" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          pathlib.Path(sys.argv[3]).write_text(
+              json.dumps({"subject": sys.argv[1], "body": sys.argv[2]}), encoding="utf-8"
+          )
+          PY
+          review_enabled=0
+          user_key=""
+          for path in .github/slipcode/user.pub .slipcode/user.pub; do
+            if [ -f "$path" ]; then
+              user_key="$path"
+              break
+            fi
+          done
+          if [ -n "$user_key" ] && [ -n "${SLIPCODE_RUNNER_KEY:-}" ]; then
+            printf '%s' "$SLIPCODE_RUNNER_KEY" > "$RUNNER_TEMP/review-runner.key"
+            chmod 600 "$RUNNER_TEMP/review-runner.key"
+            if python "$RUNNER_TEMP/review-seal.py" seal --key "$user_key" --in "$review_candidate" --out "$RUNNER_TEMP/review.sealed" --base64 2>/dev/null; then
+              if git ls-remote --exit-code --heads origin "$data" >/dev/null 2>&1; then
+                git fetch --depth=1 origin "$data"
+                git switch -c "$data" FETCH_HEAD
+              else
+                git switch --orphan "$data"
+                git rm -rf . >/dev/null 2>&1 || true
+              fi
+              mkdir -p ".slipcode/review"
+              base64 -w0 "$RUNNER_TEMP/review.sealed" > ".slipcode/review/${GITHUB_RUN_ID}.sealed"
+              git add ".slipcode/review/${GITHUB_RUN_ID}.sealed"
+              if ! git diff --cached --quiet; then
+                git commit -m "Publish commit review" -m "Run ${GITHUB_RUN_ID}" >/dev/null
+                if git push origin "$data" >/dev/null 2>&1; then
+                  review_enabled=1
+                fi
+              fi
+            fi
+          fi
+          if [ "$review_enabled" = "1" ]; then
+            echo "commit review published; waiting up to 5 minutes for an answer"
+            answer_path=".slipcode/answers/commit-${GITHUB_RUN_ID}.sealed"
+            waited=0
+            while [ "$waited" -lt 330 ]; do
+              answer_b64="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/${answer_path}?ref=${data}" 2>/dev/null | python -c 'import base64, json, sys; d = json.load(sys.stdin); print(base64.b64decode(d.get("content", "")).decode())' 2>/dev/null || true)"
+              if [ -n "$answer_b64" ]; then
+                printf '%s' "$answer_b64" > "$RUNNER_TEMP/review-answer.sealed"
+                if python "$RUNNER_TEMP/review-seal.py" open --key "$RUNNER_TEMP/review-runner.key" --in "$RUNNER_TEMP/review-answer.sealed" --out "$RUNNER_TEMP/review-answer.json" --base64 2>/dev/null; then
+                  python - "$RUNNER_TEMP/review-answer.json" "$RUNNER_TEMP/commit-subject" "$RUNNER_TEMP/commit-body" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          try:
+              data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              data = {}
+          subj = " ".join(str(data.get("subject") or "").split())[:200]
+          if subj:
+              pathlib.Path(sys.argv[2]).write_text(subj, encoding="utf-8")
+          if "body" in data:
+              pathlib.Path(sys.argv[3]).write_text(str(data.get("body") or "")[:12000], encoding="utf-8")
+          PY
+                  if [ -s "$RUNNER_TEMP/commit-subject" ]; then
+                    subject="$(cat "$RUNNER_TEMP/commit-subject")"
+                  fi
+                  body="$(cat "$RUNNER_TEMP/commit-body")"
+                  echo "commit review answered; using the edited message"
+                  break
+                fi
+                echo "answer file present but unreadable; still waiting"
+              fi
+              sleep 10
+              waited=$((waited + 10))
+            done
+          fi
+          rm -f "$RUNNER_TEMP/review-runner.key" "$RUNNER_TEMP/review-answer.sealed" \
+            "$RUNNER_TEMP/review.sealed" "$review_candidate"
 
           apply_run() {
             if [ -s "$patch" ]; then
@@ -379,7 +636,12 @@ jobs:
             if git diff --cached --quiet; then
               return 1
             fi
-            git commit -m "$subject" -m "$body" -m "$marker"
+            commit_args=(-m "$subject")
+            if [ -n "$body" ]; then
+              commit_args+=(-m "$body")
+            fi
+            commit_args+=(-m "$marker")
+            git commit "${commit_args[@]}"
             return 0
           }
 
@@ -418,38 +680,45 @@ jobs:
             fi
           done
 
-          if git ls-remote --exit-code --heads origin "$log" >/dev/null 2>&1; then
-            git fetch --depth=1 origin "$log"
-            git switch -c "$log" FETCH_HEAD
+          if git ls-remote --exit-code --heads origin "$data" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "$data"
+            git switch -C "$data" FETCH_HEAD
           else
-            git switch --orphan "$log"
+            git switch --orphan "$data"
             git rm -rf . >/dev/null 2>&1 || true
           fi
 
-          write_log() {
-            mkdir -p "$log_dir"
-            cp "$RUNNER_TEMP/artifacts/transcript.sealed" "$log_dir/transcript.sealed"
-            rm -f "$log_dir/message.json"
+          write_data() {
+            mkdir -p ".slipcode/results" ".slipcode/thoughts"
             if [ -f "$message" ]; then
-              cp "$message" "$log_dir/message.json"
+              cp "$message" ".slipcode/results/${GITHUB_RUN_ID}.json"
             fi
-            git add "$log_dir"
+            # Only the newest thought process is kept per repository: drop the
+            # previous ones before saving this run's.
+            find ".slipcode/thoughts" -type f ! -name "${GITHUB_RUN_ID}.sealed" -delete
+            if [ -f "$RUNNER_TEMP/artifacts/live-snapshot.sealed" ]; then
+              base64 -w0 "$RUNNER_TEMP/artifacts/live-snapshot.sealed" > ".slipcode/thoughts/${GITHUB_RUN_ID}.sealed"
+            fi
+            # The review round-trip is done; clear this run's files and any
+            # a failed earlier run left behind.
+            rm -f .slipcode/review/*.sealed .slipcode/answers/commit-*.sealed
+            git add -A ".slipcode"
             if git diff --cached --quiet; then
               return 0
             fi
-            git commit -m "Add sealed transcript" -m "Run ${GITHUB_RUN_ID}"
+            git commit -m "Add run history" -m "Run ${GITHUB_RUN_ID}"
           }
 
-          write_log
+          write_data
           for attempt in 1 2 3; do
-            if git push origin "$log"; then
+            if git push origin "$data"; then
               break
             fi
             if [ "$attempt" = "3" ]; then
-              echo "could not push $log after 3 attempts" >&2
+              echo "could not push $data after 3 attempts" >&2
               exit 1
             fi
-            git fetch --depth=1 origin "$log"
-            git switch -C "$log" FETCH_HEAD
-            write_log
+            git fetch --depth=1 origin "$data"
+            git switch -C "$data" FETCH_HEAD
+            write_data
           done
